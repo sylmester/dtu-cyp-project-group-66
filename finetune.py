@@ -21,17 +21,46 @@ from models.gbm import LightGBMModel
 from prepare_data import REG, CLS
 
 
-def masked_loss(pred, y, task, mean, std):
+def masked_loss(pred, y, task, mean, std, pos_weight=None):
     mask = torch.isfinite(y)
     if not mask.any():
         return None
     # Index BEFORE applying the loss: multiplying NaN losses by zero is not safe.
     if task == 'regression':
         return nn.functional.mse_loss(pred[mask], ((y - mean) / std)[mask])
-    return nn.functional.binary_cross_entropy_with_logits(pred[mask], y[mask])
+    weight = None if pos_weight is None else pos_weight.expand_as(y)[mask]
+    return nn.functional.binary_cross_entropy_with_logits(pred[mask], y[mask], pos_weight=weight)
 
 
-def metrics(frame, predictions, targets, task):
+def positive_weights(setting, train, targets, device):
+    """BCE pos_weight per target: None (off), 'auto' (negatives/positives in train) or a number."""
+    if setting is None:
+        return None
+    if setting == 'auto':
+        positives = train[targets].sum().to_numpy(dtype=float)
+        negatives = train[targets].notna().sum().to_numpy(dtype=float) - positives
+        values = negatives / positives
+    else:
+        values = np.full(len(targets), float(setting))
+    print(f'BCE pos_weight: {dict(zip(targets, np.round(values, 3).tolist()))}', flush=True)
+    return torch.tensor(values, dtype=torch.float32, device=device)
+
+
+def tune_thresholds(frame, predictions, targets):
+    """Per target, the probability cutoff that maximizes MCC on these (validation) predictions."""
+    thresholds = {}
+    for j, target in enumerate(targets):
+        y = frame[target].to_numpy(dtype=float)
+        mask = np.isfinite(y)
+        y, pred = y[mask], predictions[mask, j]
+        candidates = np.unique(pred)
+        scores = [matthews_corrcoef(y, pred >= t) for t in candidates]
+        thresholds[target] = float(candidates[int(np.argmax(scores))])
+    return thresholds
+
+
+def metrics(frame, predictions, targets, task, thresholds=None):
+    """thresholds (classification only): per-target cutoffs tuned on VALIDATION; adds MCC_tuned."""
     result = {}
     for j, target in enumerate(targets):
         y = frame[target].to_numpy(dtype=float)
@@ -57,11 +86,18 @@ def metrics(frame, predictions, targets, task):
                               'AUROC': float(roc_auc_score(y, pred)) if both else None,
                               'AP': float(average_precision_score(y, pred)) if both else None,
                               'n': len(y), 'positive_fraction': float(y.mean())}
-    primary = 'ST-RAE' if task == 'regression' else 'MCC'
-    scores = [result[t][primary] for t in targets]
-    # Do not silently omit an endpoint when reporting a macro score.
-    result['macro_' + primary] = (float(np.mean(scores))
-        if all(s is not None and np.isfinite(s) for s in scores) else None)
+            if thresholds is not None:
+                result[target].update(threshold=thresholds[target],
+                                      MCC_tuned=float(matthews_corrcoef(y, pred >= thresholds[target])))
+    if task == 'regression':
+        names = ['ST-RAE']
+    else:
+        names = ['MCC', 'AUROC', 'AP'] + (['MCC_tuned'] if thresholds is not None else [])
+    for name in names:
+        scores = [result[t].get(name) for t in targets]
+        # Do not silently omit an endpoint when reporting a macro score.
+        result['macro_' + name] = (float(np.mean(scores))
+            if all(s is not None and np.isfinite(s) for s in scores) else None)
     return result
 
 
@@ -92,6 +128,9 @@ def train_torch(cfg, train, val, targets, task, data, out):
         mean = torch.tensor(train[targets].mean().to_numpy(), dtype=torch.float32, device=model.device)
         std = torch.tensor(train[targets].std(ddof=0).to_numpy(), dtype=torch.float32,
                            device=model.device).clamp_min(1e-6)
+    pos_weight = (positive_weights(cfg.train.get('pos_weight'), train, targets, model.device)
+                  if task == 'classification' else None)
+    select_on = 'macro_ST-RAE' if task == 'regression' else 'macro_' + cfg.train.get('select_on', 'MCC')
     batch_size = cfg.train.batch_size
     train_loader = model.loader(train, targets, batch_size, shuffle=True)
     val_loader = model.loader(val, targets, batch_size)
@@ -102,7 +141,7 @@ def train_torch(cfg, train, val, targets, task, data, out):
         loss_sum, observed = 0., 0
         for batch in train_loader:
             y = batch['y'].to(model.device)
-            loss = masked_loss(model(batch).float(), y, task, mean, std)
+            loss = masked_loss(model(batch).float(), y, task, mean, std, pos_weight)
             if loss is None:
                 continue
             if not torch.isfinite(loss):
@@ -116,9 +155,12 @@ def train_torch(cfg, train, val, targets, task, data, out):
             loss_sum += loss.item() * n
             observed += n
         score = metrics(val, predict(model, val_loader, task, mean, std), targets, task)
-        primary = score['macro_ST-RAE' if task == 'regression' else 'macro_MCC']
+        if select_on not in score:
+            raise ValueError(f'Unknown train.select_on {cfg.train.select_on!r}; use AUROC, AP or MCC')
+        primary = score[select_on]
         if primary is None:
             raise ValueError('Validation metric undefined; check endpoint coverage and split')
+        # Higher is better for MCC/AUROC/AP. Ties keep the earlier epoch.
         selection = primary if task == 'regression' else -primary
         record = {'epoch': epoch, 'train_loss': loss_sum / observed, **score}
         with (out / 'history.jsonl').open('a') as f:
@@ -131,7 +173,7 @@ def train_torch(cfg, train, val, targets, task, data, out):
     saved = torch.load(out / 'best.pt', map_location=model.device, weights_only=True)
     model.load_state_dict(saved['model'])
     mean, std = saved['mean'], saved['std']
-    print(f'Best epoch: {saved["epoch"]}', flush=True)
+    print(f'Best epoch: {saved["epoch"]} (selected on validation {select_on})', flush=True)
     return lambda frame: predict(model, model.loader(frame, targets, batch_size), task, mean, std)
 
 
@@ -189,7 +231,14 @@ def main(cfg):
     else:
         predict_frame = train_torch(cfg, train, val, targets, task, data, out)
     validation_predictions = predict_frame(val)
-    (out / 'validation_metrics.json').write_text(json.dumps(metrics(val, validation_predictions, targets, task), indent=2))
+    # Classification: tune one cutoff per target on VALIDATION only, then apply it unchanged to test.
+    # Validation MCC_tuned is optimistic (fitted there); test MCC_tuned is the fair number.
+    thresholds = None
+    if task == 'classification':
+        thresholds = tune_thresholds(val, validation_predictions, targets)
+        (out / 'thresholds.json').write_text(json.dumps(thresholds, indent=2))
+    (out / 'validation_metrics.json').write_text(
+        json.dumps(metrics(val, validation_predictions, targets, task, thresholds), indent=2))
     vp = val[['SMILES', 'Molecule_Name']].copy()
     vp[targets] = validation_predictions
     vp.to_csv(out / 'validation_predictions.csv', index=False)
@@ -200,9 +249,9 @@ def main(cfg):
     if set(frame.canonical_smiles) & set(test.canonical_smiles):
         raise ValueError('Exact molecule leakage into the test split')
     predictions = predict_frame(test)
-    test_scores = metrics(test, predictions, targets, task)
+    test_scores = metrics(test, predictions, targets, task, thresholds)
     (out / 'test_metrics.json').write_text(json.dumps(test_scores, indent=2))
-    # Classification exports probabilities; metrics use a fixed 0.5 threshold.
+    # Classification exports probabilities; MCC uses a fixed 0.5 threshold, MCC_tuned the validation-tuned one.
     output = test[['SMILES', 'Molecule_Name']].copy()
     output[targets] = predictions
     output.to_csv(out / 'test_predictions.csv', index=False)

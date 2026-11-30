@@ -11,6 +11,11 @@ data: data              # Output folder of prepare_data.py
 seed: 42
 device: cuda
 
+# Shared training options for the torch models (each conf/model/*.yaml adds its own train: settings).
+train:
+  select_on: AUROC      # Classification checkpoint selection on validation: AUROC | AP | MCC (MCC at 0.5)
+  pos_weight: null      # Classification BCE positive-class weight: null (off) | auto (neg/pos per target) | a number
+
 hydra:
   run:
     dir: runs/${task}/${model.name}/${now:%Y-%m-%d_%H-%M-%S}
